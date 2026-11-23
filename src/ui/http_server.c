@@ -1843,7 +1843,7 @@ static void unwatch_project(cbm_http_server_t *srv, const char *name) {
     }
 }
 
-/* DELETE /api/project?name=X — deletes the .db file */
+/* DELETE /api/project?name=X — deletes the .db, WAL/SHM, and ADR sidecar */
 static void handle_delete_project(cbm_http_server_t *srv, cbm_http_conn_t *c,
                                   const cbm_http_req_t *req) {
     char name[256] = {0};
@@ -1882,12 +1882,21 @@ static void handle_delete_project(cbm_http_server_t *srv, cbm_http_conn_t *c,
         return;
     }
 
-    /* Also remove WAL and SHM files if they exist */
+    /* Also remove WAL and SHM files if they exist. The ADR sidecar lives
+     * beside the graph DB as "<db>.adr.db"; deleting only the graph DB left
+     * it behind (the MCP delete path already removes it). */
     char wal_path[1040], shm_path[1040];
     snprintf(wal_path, sizeof(wal_path), "%s-wal", db_path);
     snprintf(shm_path, sizeof(shm_path), "%s-shm", db_path);
     (void)unlink(wal_path);
     (void)unlink(shm_path);
+
+    char adr_path[1056];
+    int adr_n = snprintf(adr_path, sizeof(adr_path), "%s.adr.db", db_path);
+    if (adr_n > 0 && (size_t)adr_n < sizeof(adr_path)) {
+        (void)unlink(adr_path);
+        (void)cbm_remove_db_sidecars(adr_path);
+    }
 
     unwatch_project(srv, name);
     cbm_log_info("ui.project.deleted", "name", name);
