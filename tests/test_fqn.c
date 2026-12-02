@@ -512,30 +512,30 @@ TEST(fqn_folder_double_slash) {
  * ================================================================ */
 
 TEST(project_name_unix_path) {
-    ASSERT_FQN(cbm_project_name_from_path("/Users/dev/my-project"), "Users-dev-my-project");
+    ASSERT_FQN(cbm_project_name_from_path("/Users/dev/my-project"), "my-project");
     PASS();
 }
 
 TEST(project_name_windows_path) {
-    ASSERT_FQN(cbm_project_name_from_path("C:\\Users\\dev\\project"), "C-Users-dev-project");
+    ASSERT_FQN(cbm_project_name_from_path("C:\\Users\\dev\\project"), "project");
     PASS();
 }
 
 TEST(project_name_with_colons) {
-    /* Colons replaced with dashes (e.g., C: drive) */
-    ASSERT_FQN(cbm_project_name_from_path("C:/dev/proj"), "C-dev-proj");
+    /* Only the last segment is used; unsafe characters inside it are sanitized. */
+    ASSERT_FQN(cbm_project_name_from_path("C:/dev/proj"), "proj");
     PASS();
 }
 
 TEST(project_name_multiple_slashes) {
-    /* Consecutive slashes become one dash */
-    ASSERT_FQN(cbm_project_name_from_path("/home///user//code"), "home-user-code");
+    /* Only the final non-empty folder segment is used. */
+    ASSERT_FQN(cbm_project_name_from_path("/home///user//code"), "code");
     PASS();
 }
 
 TEST(project_name_leading_trailing_slashes) {
     /* Leading/trailing dashes trimmed */
-    ASSERT_FQN(cbm_project_name_from_path("/foo/bar/"), "foo-bar");
+    ASSERT_FQN(cbm_project_name_from_path("/foo/bar/"), "bar");
     PASS();
 }
 
@@ -562,7 +562,7 @@ TEST(project_name_single_segment) {
 
 TEST(project_name_mixed_separators) {
     /* Mix of forward slash, backslash, colon */
-    ASSERT_FQN(cbm_project_name_from_path("C:\\Users/dev:proj"), "C-Users-dev-proj");
+    ASSERT_FQN(cbm_project_name_from_path("C:\\Users/dev:proj"), "proj");
     PASS();
 }
 
@@ -573,7 +573,13 @@ TEST(project_name_already_dashed) {
 }
 
 TEST(project_name_deep_path) {
-    ASSERT_FQN(cbm_project_name_from_path("/a/b/c/d/e/f/g"), "a-b-c-d-e-f-g");
+    ASSERT_FQN(cbm_project_name_from_path("/a/b/c/d/e/f/g"), "g");
+    PASS();
+}
+
+TEST(project_name_double_dash_segment_is_preserved) {
+    /* A real folder may itself contain "--"; keep it. */
+    ASSERT_FQN(cbm_project_name_from_path("/x/A--B"), "A--B");
     PASS();
 }
 
@@ -589,7 +595,7 @@ TEST(project_name_backslash_only) {
 }
 
 TEST(project_name_consecutive_colons) {
-    ASSERT_FQN(cbm_project_name_from_path("a::b"), "a-b");
+    ASSERT_FQN(cbm_project_name_from_path("a::b"), "a--b");
     PASS();
 }
 
@@ -623,8 +629,7 @@ TEST(project_name_encodes_unicode_segments_issue571) {
         "\xe5\x90\x8e\xe7\xab\xaf/"
         "\xe4\xbf\xa1\xe7\xa7\x9f\xe9\xa3\x8e\xe6\x8e\xa7\xe9\x80\x9a\xe5\x90\x8e\xe7\xab\xaf");
     ASSERT_NOT_NULL(got);
-    ASSERT_STR_EQ(got, "Users-yunxin-Desktop-e5bc80e58f91-e5908ee7abaf-"
-                       "e4bfa1e7a79fe9a38ee68ea7e9809ae5908ee7abaf");
+    ASSERT_STR_EQ(got, "e4bfa1e7a79fe9a38ee68ea7e9809ae5908ee7abaf");
     ASSERT_TRUE(cbm_validate_project_name(got));
     free(got);
     PASS();
@@ -667,10 +672,10 @@ TEST(project_name_length_capped_issue624) {
         memcpy(deepA + p, KAI, 3);
         p += 3;
     }
-    /* deepB shares the entire deep prefix and differs ONLY in the trailing seg */
+    /* deepB shares the entire deep leaf prefix and differs only in its tail. */
     memcpy(deepB, deepA, p);
-    memcpy(deepA + p, "/alpha", 7); /* includes NUL */
-    memcpy(deepB + p, "/omega", 7);
+    memcpy(deepA + p, "alpha", 6); /* includes NUL */
+    memcpy(deepB + p, "omega", 6);
 
     char *nameA = cbm_project_name_from_path(deepA);
     char *nameB = cbm_project_name_from_path(deepB);
@@ -683,8 +688,8 @@ TEST(project_name_length_capped_issue624) {
     /* (b) still a valid project name (resolve_store must accept it) */
     ASSERT_TRUE(cbm_validate_project_name(nameA));
     ASSERT_TRUE(cbm_validate_project_name(nameB));
-    /* (c) two deep paths differing only in the trailing segment must NOT
-     * collide after capping — the hash suffix disambiguates them. */
+    /* (c) two deep leaves differing only in their tail must NOT collide after
+     * capping — the hash suffix disambiguates them. */
     ASSERT_STR_NEQ(nameA, nameB);
 
     free(nameA);
@@ -697,8 +702,7 @@ TEST(project_name_length_capped_issue624) {
         "\xe4\xbf\xa1\xe7\xa7\x9f\xe9\xa3\x8e\xe6\x8e\xa7\xe9\x80\x9a\xe5\x90\x8e\xe7\xab\xaf");
     ASSERT_NOT_NULL(shortName);
     ASSERT_LTE(strlen(shortName), FQN_CAP_UNDER_TEST);
-    ASSERT_STR_EQ(shortName, "Users-yunxin-Desktop-e5bc80e58f91-e5908ee7abaf-"
-                             "e4bfa1e7a79fe9a38ee68ea7e9809ae5908ee7abaf");
+    ASSERT_STR_EQ(shortName, "e4bfa1e7a79fe9a38ee68ea7e9809ae5908ee7abaf");
     free(shortName);
 
     PASS();
@@ -817,6 +821,7 @@ SUITE(fqn) {
     RUN_TEST(project_name_mixed_separators);
     RUN_TEST(project_name_already_dashed);
     RUN_TEST(project_name_deep_path);
+    RUN_TEST(project_name_double_dash_segment_is_preserved);
     RUN_TEST(project_name_always_validator_safe_issue349);
     RUN_TEST(project_name_encodes_unicode_segments_issue571);
     RUN_TEST(project_name_unicode_segments_do_not_collide_issue571);

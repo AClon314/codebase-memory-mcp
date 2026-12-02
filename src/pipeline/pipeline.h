@@ -255,14 +255,14 @@ char *cbm_pipeline_fqn_folder(const char *project, const char *rel_dir);
  * dot-only segments used by Python relative imports. */
 char *cbm_pipeline_resolve_relative_import(const char *source_rel, const char *module_path);
 
-/* Derive project name from an absolute path.
- * Replaces / and : with -, collapses --, trims leading -.
- * Caller must free() the returned string. */
+/* Derive the default project name from an absolute path: its last folder
+ * segment, sanitized for a portable DB filename. Caller must free(). */
 char *cbm_project_name_from_path(const char *abs_path);
 
 /* The name-mapping half of cbm_project_name_from_path, WITHOUT path
  * canonicalization: maps any string to the stored project-name form (unsafe
- * ASCII -> '-', non-ASCII bytes -> two hex digits, dash/dot collapse, trim,
+ * ASCII -> '-', folder separators -> "--", non-ASCII bytes -> two hex digits,
+ * dot-run collapse, trim,
  * #624 length cap). Lets a selector such as a bare non-ASCII folder name be
  * encoded exactly like the segment it came from (#1827). Caller frees. */
 char *cbm_project_name_sanitize(const char *name_path);

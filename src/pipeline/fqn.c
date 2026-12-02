@@ -467,7 +467,20 @@ char *cbm_project_name_from_path(const char *abs_path) {
         cbm_normalize_path_sep(real);
         name_path = real;
     }
-    return cbm_project_name_sanitize(name_path);
+    char *copy = strdup(name_path);
+    if (!copy) {
+        return strdup("root");
+    }
+    cbm_normalize_path_sep(copy);
+    size_t len = strlen(copy);
+    while (len > 0 && copy[len - SKIP_ONE] == '/') {
+        copy[--len] = '\0';
+    }
+    char *leaf = strrchr(copy, '/');
+    leaf = leaf ? leaf + SKIP_ONE : copy;
+    char *result = cbm_project_name_sanitize(leaf);
+    free(copy);
+    return result;
 }
 
 char *cbm_project_name_sanitize(const char *name_path) {
@@ -483,10 +496,10 @@ char *cbm_project_name_sanitize(const char *name_path) {
     cbm_normalize_path_sep(path);
 
     /* Map every character that is unsafe for portable project DB names. We
-     * keep derived names in [A-Za-z0-9._-], so anything else — path
-     * separators, ':', spaces, '@', '+', … — must be normalized here.
-     * Otherwise a repo like
-     * "/home/u/my project" yields the name "home-u-my project": indexing
+     * keep derived names in [A-Za-z0-9._-]. Folder separators become "--" so
+     * the visual boundary survives; other unsafe characters (':', spaces,
+     * '@', '+', …) become one '-'. Otherwise a repo like
+     * "/home/u/my project" yields the name "home--u--my-project": indexing
      * creates the DB and it shows in list_projects, but resolve_store rejects
      * the space and reports project-not-found (#349).
      *
@@ -508,6 +521,12 @@ char *cbm_project_name_sanitize(const char *name_path) {
                     c == '.' || c == '_' || c == '-';
         if (safe) {
             mapped[mlen++] = (char)c;
+        } else if (c == '/' || c == '\\') {
+            /* Folder boundary. Keep it visibly distinct from ordinary unsafe
+             * characters: code-graph uses the same "--" join for its
+             * privacy-preserving short project names. */
+            mapped[mlen++] = '-';
+            mapped[mlen++] = '-';
         } else if (c >= 0x80) {
             mapped[mlen++] = hex_digits[(c >> 4) & 0xF];
             mapped[mlen++] = hex_digits[c & 0xF];
@@ -520,12 +539,12 @@ char *cbm_project_name_sanitize(const char *name_path) {
     path = mapped;
     len = mlen;
 
-    /* Collapse consecutive dashes, and consecutive dots (the validator also
-     * rejects any ".." sequence). */
+    /* Collapse consecutive dots (the validator also rejects any ".."
+     * sequence). Dashes are kept: "--" is the folder separator. */
     char *dst = path;
     char prev = 0;
     for (size_t i = 0; i < len; i++) {
-        if ((path[i] == '-' && prev == '-') || (path[i] == '.' && prev == '.')) {
+        if (path[i] == '.' && prev == '.') {
             continue;
         }
         *dst++ = path[i];

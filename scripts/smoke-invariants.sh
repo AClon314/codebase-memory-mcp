@@ -306,16 +306,17 @@ GOEOF
     git -C "$TEST_REPO" -c user.email=smoke@test -c user.name=smoke commit -q -m init 2>/dev/null || true
 
     TEST_REPO_NATIVE="$(native_path "$TEST_REPO")"
-    # Project name derivation mirrors cbm_project_name_from_path: every char not
-    # in [A-Za-z0-9._-] → '-', collapse repeats, trim leading/trailing '-'/'.'.
+    # Project name derivation mirrors cbm_project_name_from_path: use the
+    # last folder segment, map other chars outside [A-Za-z0-9._-] to '-', and
+    # collapse only dot runs.
     PROJ_NAME="$("$PY" - "$TEST_REPO_NATIVE" <<'PYEOF'
 import sys, re
-p = sys.argv[1]
-s = re.sub(r'[^A-Za-z0-9._-]', '-', p)
-s = re.sub(r'-{2,}', '-', s)
+p = sys.argv[1].replace('\\', '/').rstrip('/')
+s = p.rsplit('/', 1)[-1]
+s = re.sub(r'[^A-Za-z0-9._-]', '-', s)
 s = re.sub(r'\.{2,}', '.', s)
 s = s.strip('-').lstrip('.')
-print(s)
+print(s or 'root')
 PYEOF
 )"
 }

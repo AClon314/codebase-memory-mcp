@@ -38,9 +38,9 @@ repo_for() {
     esac
 }
 
-# project name == cbm_project_name_from_path(): strip leading '/', map every
-# char outside [A-Za-z0-9._-] to '-'.
-project_name() { printf '%s' "$1" | sed 's#^/##; s#[^A-Za-z0-9._-]#-#g'; }
+# project name == cbm_project_name_from_path(): take the last folder segment
+# and map every char outside [A-Za-z0-9._-] to '-'.
+project_name() { printf '%s' "$1" | sed 's#/*$##; s#.*[/\\]##; s#[^A-Za-z0-9._-]#-#g'; }
 
 # Run query_graph and print the first integer in the JSON response (or -1).
 query_count() {
