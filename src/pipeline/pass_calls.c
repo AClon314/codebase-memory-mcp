@@ -410,7 +410,7 @@ static const char pc_import_blocked[] = "";
 
 static bool pc_external_import_lang(CBMLanguage lang) {
     return lang == CBM_LANG_PYTHON || lang == CBM_LANG_JAVASCRIPT || lang == CBM_LANG_TYPESCRIPT ||
-           lang == CBM_LANG_TSX;
+           lang == CBM_LANG_TSX || lang == CBM_LANG_GO;
 }
 
 /* Whether an import can name an external module at all: a relative path
@@ -422,6 +422,11 @@ static bool pc_import_may_be_external(CBMLanguage lang, const CBMImport *imp) {
     }
     if (lang == CBM_LANG_PYTHON) {
         return true;
+    }
+    /* Go: the standard library's client only (#2538); `http.Get` names it by
+     * nothing but the import. */
+    if (lang == CBM_LANG_GO) {
+        return strcmp(m, "net/http") == 0;
     }
     return m[0] != '/' && m[0] != '~' && m[0] != '#' && strncmp(m, "@/", PAIR_LEN) != 0;
 }
@@ -546,7 +551,11 @@ cbm_svc_kind_t cbm_pipeline_external_import_service(cbm_external_import_index_t 
     if (!index || !gbuf || !spelled || spelled_sz == 0 || !callee || !callee[0] || !u || !u[0] ||
         !pc_external_import_lang(lang) || call->requires_lsp_resolution ||
         (lang == CBM_LANG_PYTHON && call->callee_is_locally_bound) ||
-        cbm_service_pattern_route_method(callee) != NULL ||
+        /* Go's `.Get` / `.Post` are route verbs too, but a call bound to
+         * net/http is a request, with an absolute URL or with the path left of
+         * `base + "/x"`: net/http registers routes with Handle / HandleFunc. */
+        (lang == CBM_LANG_GO ? u[0] != '/' && strstr(u, "://") == NULL
+                             : cbm_service_pattern_route_method(callee) != NULL) ||
         cbm_service_pattern_is_global_fetch(callee)) {
         return CBM_SVC_NONE;
     }
@@ -984,6 +993,15 @@ static int calls_emit_unresolved_service(cbm_pipeline_ctx_t *ctx, const CBMCall 
     return calls_emit_service_call(ctx, call, source_node, svc, NULL, evidence);
 }
 
+void cbm_pipeline_emit_field_call_usage(cbm_gbuf_t *gbuf, const cbm_gbuf_node_t *source,
+                                        const cbm_gbuf_node_t *field, const CBMCall *call) {
+    char esc_ref[CBM_SZ_256];
+    cbm_json_escape(esc_ref, sizeof(esc_ref), call->callee_name);
+    char props[CBM_SZ_512];
+    snprintf(props, sizeof(props), "{\"callee\":\"%s\"}", esc_ref);
+    cbm_gbuf_insert_edge(gbuf, source->id, field->id, "USAGE", props);
+}
+
 /* Apply the field-call policy after a registry target has been found. */
 static const cbm_gbuf_node_t *calls_field_target(cbm_pipeline_ctx_t *ctx, const CBMCall *call,
                                                  const CBMResolvedCallArray *lsp_calls,
@@ -994,6 +1012,9 @@ static const cbm_gbuf_node_t *calls_field_target(cbm_pipeline_ctx_t *ctx, const 
     switch (cbm_call_onto_field_policy(lang, call->callee_name, target_node->label,
                                        target_node->file_path)) {
     case CBM_FIELD_CALL_DROP:
+        return NULL;
+    case CBM_FIELD_CALL_AS_USAGE:
+        cbm_pipeline_emit_field_call_usage(ctx->gbuf, source_node, target_node, call);
         return NULL;
     case CBM_FIELD_CALL_BY_OWNER:
         /* An arrow call was already bound this way by registry resolution. */
@@ -1037,7 +1058,8 @@ static bool calls_emit_lsp_target(cbm_pipeline_ctx_t *ctx, const CBMCall *call,
     }
     /* LSP textual fallbacks can also name data, as with static imports. The
      * call is handled: no edge, and no registry fallback after it. */
-    if (cbm_java_suppress_call_to_data_member(lang == CBM_LANG_JAVA, target_node->label)) {
+    if (cbm_java_suppress_call_to_data_member(cbm_call_never_names_data(lang),
+                                              target_node->label)) {
         return true;
     }
     cbm_resolution_t res = {0};
@@ -1122,7 +1144,8 @@ static int resolve_single_call(cbm_pipeline_ctx_t *ctx, CBMCall *call, const CBM
                                const char **imp_vals, int imp_count, CBMLanguage lang,
                                const CBMImportArray *imports, const char *route_mount,
                                const cbm_php_vendor_names_t *php_vendor,
-                               cbm_external_import_index_t *ext_imports, CBMCallEvidence *evidence,
+                               cbm_external_import_index_t *ext_imports,
+                               const cbm_pipeline_lsp_index_t *lsp_index, CBMCallEvidence *evidence,
                                cbm_site_file_t *site) {
     const CBMResolvedCallArray *lsp_calls = &result->resolved_calls;
     const cbm_gbuf_node_t *source_node = calls_find_source(ctx, rel, call->enclosing_func_qn);
@@ -1133,8 +1156,8 @@ static int resolve_single_call(cbm_pipeline_ctx_t *ctx, CBMCall *call, const CBM
     /* LSP-resolved calls take precedence over registry-textual matching.
      * Unique-tail fallbacks are JVM-only (see cbm_pipeline_lsp_allow_tail_match). */
     bool allow_tail = cbm_pipeline_lsp_allow_tail_match(lang);
-    const CBMResolvedCall *lsp = cbm_pipeline_find_lsp_resolution_in_graph(
-        lsp_calls, call, allow_tail, ctx->gbuf, ctx->project_name);
+    const CBMResolvedCall *lsp = cbm_pipeline_lsp_index_find(lsp_index, lsp_calls, call, allow_tail,
+                                                             ctx->gbuf, ctx->project_name);
     /* #1186: a PHP call on a vendor type (`new Request`, or a receiver the LSP
      * typed as an imported vendor class) takes the LSP result or no target: a
      * same-named project symbol found by name alone is never the vendor's.
@@ -1278,6 +1301,13 @@ static int resolve_single_call(cbm_pipeline_ctx_t *ctx, CBMCall *call, const CBM
         cbm_pipeline_emit_spawn(ctx->gbuf, source_node, call, &spawn);
         return SKIP_ONE;
     }
+    /* Go: `http.Get` under `import "net/http"` names that package, whatever
+     * project `Get` the registry matched by name (#2538). MUST match
+     * pass_parallel.c. */
+    if (lang == CBM_LANG_GO && calls_emit_import_service(ctx, call, source_node, rel, lang, imports,
+                                                         ext_imports, evidence)) {
+        return SKIP_ONE;
+    }
     if (!res.qualified_name || res.qualified_name[0] == '\0') {
         /* Resolution is empty when the callee belongs to an EXTERNAL client
          * library whose source is not in the indexed tree (e.g. `requests.get`,
@@ -1397,7 +1427,8 @@ static int resolve_single_call(cbm_pipeline_ctx_t *ctx, CBMCall *call, const CBM
                                             cbm_pipeline_get_nsmap()) ||
         /* MUST match pass_parallel.c exactly. */
         (lang == CBM_LANG_PHP && cbm_suppress_weak_member_match(true, true, res.strategy) &&
-         cbm_pipeline_php_receiver_type_unindexed(lsp_calls, call, ctx->registry)) ||
+         cbm_pipeline_lsp_index_php_receiver_unindexed(lsp_index, lsp_calls, call,
+                                                       ctx->registry)) ||
         /* Same-module bound-receiver suppression (#1128): `axios.get()` with
          * axios imported must not bind the `get` this file happens to define.
          * The language list is inside the helper - MUST match pass_parallel.c. */
@@ -1447,10 +1478,12 @@ static int resolve_single_call(cbm_pipeline_ctx_t *ctx, CBMCall *call, const CBM
         return calls_emit_route_call(ctx, call, source_node, module_qn, imp_keys, imp_vals,
                                      imp_count, route_mount, lang, evidence);
     }
-    /* A Java call never targets data — see cbm_java_suppress_call_to_data_member.
-     * The language gate lives here, as with the guards above, and MUST match
-     * pass_parallel.c exactly or the two resolvers diverge. */
-    if (cbm_java_suppress_call_to_data_member(lang == CBM_LANG_JAVA, target_node->label)) {
+    /* A Java or VB.NET call never targets data — see
+     * cbm_java_suppress_call_to_data_member. The language gate is
+     * cbm_call_never_names_data, shared with pass_parallel.c so the two
+     * resolvers cannot diverge. */
+    if (cbm_java_suppress_call_to_data_member(cbm_call_never_names_data(lang),
+                                              target_node->label)) {
         return 0;
     }
     /* A bare Go `init(...)` calls a local closure or parameter: never a
@@ -1591,9 +1624,12 @@ int cbm_pipeline_pass_calls(cbm_pipeline_ctx_t *ctx, const cbm_file_info_t *file
     int resolved = 0;
     int unresolved = 0;
     int errors = 0;
+    /* the shared layer's memo for this pass (site_bind.h) */
+    cbm_site_memo_t *site_memo = NULL;
 
     for (int i = 0; i < file_count; i++) {
         if (cbm_pipeline_check_cancel(ctx)) {
+            cbm_pipeline_site_memo_free(site_memo);
             return CBM_NOT_FOUND;
         }
 
@@ -1602,6 +1638,7 @@ int cbm_pipeline_pass_calls(cbm_pipeline_ctx_t *ctx, const cbm_file_info_t *file
         CBMFileResult *result = calls_get_or_extract(ctx, i, &files[i], &result_owned);
         if (!result) {
             if (atomic_load(&ctx->test_declarations_failed)) {
+                cbm_pipeline_site_memo_free(site_memo);
                 return CBM_PIPELINE_ABORT_PRESERVE_DB;
             }
             errors++;
@@ -1612,6 +1649,7 @@ int cbm_pipeline_pass_calls(cbm_pipeline_ctx_t *ctx, const cbm_file_info_t *file
             if (result_owned) {
                 cbm_free_result(result);
             }
+            cbm_pipeline_site_memo_free(site_memo);
             return CBM_PIPELINE_ABORT_PRESERVE_DB;
         }
 
@@ -1643,11 +1681,19 @@ int cbm_pipeline_pass_calls(cbm_pipeline_ctx_t *ctx, const cbm_file_info_t *file
         cbm_laravel_file_route_mount(ctx->repo_path, rel, files[i].language, result, route_mount,
                                      sizeof(route_mount));
 
+        /* The file's engine rows by caller, leaf and span: one lookup per call
+         * instead of a scan of every row (shared with pass_parallel.c). */
+        cbm_pipeline_lsp_index_t lsp_index;
+        cbm_pipeline_lsp_index_build(&lsp_index, &result->resolved_calls, ctx->gbuf,
+                                     ctx->project_name,
+                                     cbm_pipeline_lsp_allow_tail_match(files[i].language));
+
         /* Resolve each call */
         cbm_external_import_index_t ext_imports = {0};
         cbm_spawn_file_begin(result->imports.items, result->imports.count);
         cbm_site_file_t site;
-        cbm_pipeline_site_bind_begin(&site, ctx, ctx->gbuf, rel, files[i].language, result);
+        cbm_pipeline_site_bind_begin(&site, ctx, ctx->gbuf, rel, files[i].language, result,
+                                     &site_memo, evidence);
         for (int c = 0; c < result->calls.count; c++) {
             CBMCall *call = &result->calls.items[c];
             if (!call->callee_name) {
@@ -1657,7 +1703,7 @@ int cbm_pipeline_pass_calls(cbm_pipeline_ctx_t *ctx, const cbm_file_info_t *file
             total_calls++;
             if (resolve_single_call(ctx, call, result, rel, module_qn, imp_keys, imp_vals,
                                     imp_count, files[i].language, &result->imports, route_mount,
-                                    &php_vendor, &ext_imports,
+                                    &php_vendor, &ext_imports, &lsp_index,
                                     calls_evidence_at(evidence, c, &fallback), &site)) {
                 resolved++;
             } else {
@@ -1667,6 +1713,7 @@ int cbm_pipeline_pass_calls(cbm_pipeline_ctx_t *ctx, const cbm_file_info_t *file
         cbm_pipeline_site_bind_end(&site, ctx->gbuf);
         cbm_spawn_file_end();
         cbm_pipeline_external_import_index_free(&ext_imports);
+        cbm_pipeline_lsp_index_free(&lsp_index);
 
         cbm_pipeline_record_unresolved_calls(ctx->pipeline, rel, result, evidence);
         cbm_free(CBM_MEM_CLASS_RESOLVE, evidence);
@@ -1678,6 +1725,7 @@ int cbm_pipeline_pass_calls(cbm_pipeline_ctx_t *ctx, const cbm_file_info_t *file
         }
     }
 
+    cbm_pipeline_site_memo_free(site_memo);
     cbm_log_info("pass.done", "pass", "calls", "total", itoa_log(total_calls), "resolved",
                  itoa_log(resolved), "unresolved", itoa_log(unresolved), "errors",
                  itoa_log(errors));
@@ -1789,8 +1837,15 @@ void cbm_pipeline_pass_fastapi_depends(cbm_pipeline_ctx_t *ctx, const cbm_file_i
             break;
         }
 
-        CBMFileResult *result = ctx->result_cache ? ctx->result_cache[i] : NULL;
+        bool loaded_spill = false;
+        CBMFileResult *result =
+            ctx->result_cache
+                ? cbm_pipeline_result_acquire(ctx, ctx->result_cache, i, NULL, &loaded_spill)
+                : NULL;
         if (!result || !file_has_depends_call(result)) {
+            if (loaded_spill && result) {
+                cbm_free_result(result);
+            }
             continue;
         }
 
@@ -1798,6 +1853,9 @@ void cbm_pipeline_pass_fastapi_depends(cbm_pipeline_ctx_t *ctx, const cbm_file_i
         int source_len = 0;
         char *source = read_file(files[i].path, &source_len);
         if (!source) {
+            if (loaded_spill) {
+                cbm_free_result(result);
+            }
             continue;
         }
 
@@ -1830,6 +1888,9 @@ void cbm_pipeline_pass_fastapi_depends(cbm_pipeline_ctx_t *ctx, const cbm_file_i
         free(module_qn);
         free_import_map(imp_keys, imp_vals, imp_count);
         free(source);
+        if (loaded_spill) {
+            cbm_free_result(result);
+        }
     }
 
     cbm_regfree(&depends_re);

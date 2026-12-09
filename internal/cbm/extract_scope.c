@@ -24,10 +24,12 @@
 #include "helpers.h"
 #include "tree_sitter/api.h"
 #include "foundation/constants.h"
+#include "foundation/compat.h" /* CBM_TLS */
 
 #include <stdatomic.h>
 #include <stdbool.h>
 #include <stdint.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -36,6 +38,7 @@ typedef enum {
     SC_ROLE_TYPE,    /* defines a type (Protobuf message, enum) */
     SC_ROLE_INCLUDE, /* an include statement, when an import starts here */
     SC_ROLE_QREF,    /* a qualified type reference: its text, qualifier included */
+    SC_ROLE_SERVICE, /* a service: its methods are symbols an rpc's types meet first */
 } sc_role_t;
 
 typedef struct {
@@ -51,23 +54,36 @@ typedef struct {
     const char *package_kind;      /* the statement naming the file's package; NULL: none */
     const char *nest_kind;         /* a type kind whose nested types it names; NULL: none */
     bool public_reexports;         /* `import public` re-exports what it imports */
+    /* a symbol scope that is no type (Protobuf: a service, its methods), the
+     * kinds of their name children ("<kind>_name"); NULL: none */
+    const char *service_kind;
+    const char *method_kind;
 } sc_lang_t;
 
 static const sc_rule_t SC_PROTO_RULES[] = {
     {"message", SC_ROLE_TYPE, "Class"}, {"enum", SC_ROLE_TYPE, "Class"},
     {"import", SC_ROLE_INCLUDE, NULL},  {"message_or_enum_type", SC_ROLE_QREF, NULL},
-    {NULL, SC_ROLE_NONE, NULL},
+    {"service", SC_ROLE_SERVICE, NULL}, {NULL, SC_ROLE_NONE, NULL},
 };
 static const char *const SC_PROTO_NAMES[] = {"message_name", "enum_name", NULL};
 
 static const sc_lang_t SC_LANGS[] = {
-    {CBM_LANG_PROTOBUF, SC_PROTO_RULES, SC_PROTO_NAMES, "package", "message", true},
+    {CBM_LANG_PROTOBUF, SC_PROTO_RULES, SC_PROTO_NAMES, "package", "message", true, "service",
+     "rpc"},
 };
 
 static _Atomic uint64_t g_scope_nodes_visited = 0;
 
 uint64_t cbm_extract_scope_nodes_visited(void) {
     return atomic_load_explicit(&g_scope_nodes_visited, memory_order_relaxed);
+}
+
+/* Steps of the walk on its own (cbm_scope_walk_rest), on this thread: none
+ * while it steps inside the unified walk. */
+static CBM_TLS uint64_t g_scope_solo_steps = 0;
+
+uint64_t cbm_extract_scope_solo_steps(void) {
+    return g_scope_solo_steps;
 }
 
 static const sc_lang_t *sc_lang(CBMLanguage lang) {
@@ -115,7 +131,7 @@ static int sc_lower_bound(const sc_ref_t *refs, int n, uint32_t key, uint64_t *s
     return lo;
 }
 
-typedef struct {
+typedef struct CBMScopeWalk {
     CBMExtractCtx *ctx;
     const sc_lang_t *lang;
     sc_ref_t *defs; /* result->defs by start line */
@@ -136,6 +152,20 @@ typedef struct {
     uint32_t *cond_depth;
     uint32_t ncond;
     uint32_t cap_cond;
+    /* symbols that are no type: the file's services, and the methods of the
+     * service holding bytes [svc_start, svc_end); each sorted by name */
+    const char **svcs;
+    uint32_t nsvcs;
+    const char **methods;
+    uint32_t nmethods;
+    uint32_t svc_start;
+    uint32_t svc_end;
+    uint64_t visited; /* nodes visited (growth tests read them with the steps) */
+    /* the depth of the node whose subtree the walk does not visit, while
+     * `muted`: a step below it does nothing */
+    uint32_t mute_depth;
+    bool muted;
+    bool failed; /* memory ran out: the walk visits nothing more */
 } sc_walk_t;
 
 /* The definition of `label` named `name` that starts on `line`; -1 when there
@@ -278,6 +308,84 @@ static void sc_include(sc_walk_t *w, TSNode n) {
     }
 }
 
+static int sc_str_cmp(const void *a, const void *b) {
+    return strcmp(*(const char *const *)a, *(const char *const *)b);
+}
+
+/* The names of `n`'s children of kind `kind` (each through its "<kind>_name"
+ * child), sorted, into an arena array; false when memory ran out. */
+static bool sc_names_of(sc_walk_t *w, TSNode n, const char *kind, const char ***out,
+                        uint32_t *count) {
+    char name_kind[CBM_SZ_64];
+    *out = NULL;
+    *count = 0;
+    if (snprintf(name_kind, sizeof(name_kind), "%s_name", kind) >= (int)sizeof(name_kind)) {
+        return true;
+    }
+    uint32_t c = ts_node_named_child_count(n);
+    const char **v = c ? cbm_arena_alloc(w->ctx->arena, c * sizeof(*v)) : NULL;
+    if (c && !v) {
+        return false;
+    }
+    for (uint32_t i = 0; i < c; i++) {
+        TSNode ch = ts_node_named_child(n, i);
+        if (strcmp(ts_node_type(ch), kind) != 0) {
+            continue;
+        }
+        uint32_t cc = ts_node_named_child_count(ch);
+        for (uint32_t j = 0; j < cc; j++) {
+            TSNode nm = ts_node_named_child(ch, j);
+            if (strcmp(ts_node_type(nm), name_kind) == 0) {
+                const char *t = sc_text(w, nm);
+                if (t) {
+                    v[(*count)++] = t;
+                }
+                break;
+            }
+        }
+    }
+    if (*count > SKIP_ONE) {
+        qsort(v, *count, sizeof(*v), sc_str_cmp);
+    }
+    *out = v;
+    return true;
+}
+
+/* Entering a service: its methods, which an rpc's types meet first. */
+static bool sc_service(sc_walk_t *w, TSNode n) {
+    w->svc_start = ts_node_start_byte(n);
+    w->svc_end = ts_node_end_byte(n);
+    return sc_names_of(w, n, w->lang->method_kind, &w->methods, &w->nmethods);
+}
+
+static bool sc_sorted_has(sc_walk_t *w, const char *const *v, uint32_t n, const char *key) {
+    w->steps++; /* one search */
+    return n > 0 && bsearch(&key, v, n, sizeof(*v), sc_str_cmp) != NULL;
+}
+
+/* Whether, on the way out from the reference at byte `at`, its first
+ * component names a symbol that is no type before any type: in an rpc a
+ * method of its service (protoc searches the service first and resolves any
+ * symbol there), or a service of the file; elsewhere a service only when the
+ * reference is qualified (an unqualified field type skips what is no type). */
+static bool sc_meets_no_type(sc_walk_t *w, const char *text, uint32_t at) {
+    if (!w->lang->service_kind || text[0] == '.') {
+        return false; /* from the root: no scope is searched */
+    }
+    size_t fl = strcspn(text, ".");
+    char first[CBM_SZ_256];
+    if (fl >= sizeof(first)) {
+        return true; /* not read: never proven */
+    }
+    memcpy(first, text, fl);
+    first[fl] = '\0';
+    bool in_rpc = at >= w->svc_start && at < w->svc_end;
+    if (in_rpc && sc_sorted_has(w, w->methods, w->nmethods, first)) {
+        return true;
+    }
+    return (in_rpc || text[fl] == '.') && sc_sorted_has(w, w->svcs, w->nsvcs, first);
+}
+
 /* A qualified type reference as written, blanks and comments between its
  * parts dropped: "google.protobuf.Empty", ".a.B", "Empty". */
 static void sc_qref(sc_walk_t *w, TSNode n) {
@@ -300,8 +408,15 @@ static void sc_qref(sc_walk_t *w, TSNode n) {
         k += ce - cb;
     }
     text[k] = '\0';
+    /* the innermost scope around it: the enclosing message (NULL when its
+     * full name is unknown), else the file's package */
+    const char *scope = w->lang->package_kind ? w->pkg : NULL;
+    if (w->nnest > 0) {
+        scope = w->nest_full[w->nnest - SKIP_ONE];
+    }
     if (k > 0) {
-        sc_emit(w, CBM_SCOPE_QREF, text, NULL, (int32_t)b, e, 0);
+        uint8_t flags = sc_meets_no_type(w, text, b) ? (uint8_t)CBM_SCOPE_NOT_A_TYPE : 0;
+        sc_emit(w, CBM_SCOPE_QREF, text, scope, (int32_t)b, e, flags);
     }
 }
 
@@ -326,6 +441,9 @@ static bool sc_visit(sc_walk_t *w, TSNode n, bool *failed) {
         case SC_ROLE_QREF:
             sc_qref(w, n);
             return false;
+        case SC_ROLE_SERVICE:
+            *failed = !sc_service(w, n);
+            return true;
         case SC_ROLE_NONE:
         default:
             return true;
@@ -362,51 +480,87 @@ static void sc_leave(sc_walk_t *w, uint32_t depth) {
     }
 }
 
-/* Depth-first over the tree with a cursor (no recursion). Returns the nodes
- * visited; stops early only when memory runs out. */
-static uint64_t sc_walk_tree(sc_walk_t *w, TSNode root) {
-    uint64_t visited = 0;
-    TSTreeCursor cur = ts_tree_cursor_new(root);
-    uint32_t depth = 0;
+/* ── The walk: begin, one step per node, end ──────────────────────── */
+
+/* One node at cursor depth `depth`, in depth-first order (a node before its
+ * children). Returns whether the walk descends into it. A step below a node
+ * the walk does not descend into, or after memory ran out, does nothing:
+ * that node is not visited. */
+bool cbm_scope_step(CBMScopeWalk *w, TSNode n, uint32_t depth) {
+    if (w->failed) {
+        return false;
+    }
+    if (w->muted) {
+        if (depth > w->mute_depth) {
+            return false;
+        }
+        w->muted = false;
+    }
+    w->visited++;
+    sc_leave(w, depth);
+    w->depth = depth;
+    if (strcmp(ts_node_type(n), "ERROR") == 0) {
+        /* a parse the facts cannot trust: what follows is not proven, and
+         * what it holds may or may not be meant */
+        if (!sc_grow(w->ctx->arena, NULL, 0, &w->cond_depth, w->ncond, &w->cap_cond)) {
+            w->failed = true;
+            return false;
+        }
+        w->cond_depth[w->ncond++] = depth;
+        sc_emit(w, CBM_SCOPE_OPAQUE, NULL, NULL, -1, ts_node_end_byte(n), 0);
+    }
+    bool failed = false;
+    bool descend = sc_visit(w, n, &failed);
+    if (failed) {
+        w->failed = true;
+        return false;
+    }
+    if (!descend) {
+        w->muted = true;
+        w->mute_depth = depth;
+    }
+    return descend;
+}
+
+/* The walk on its own, from the cursor's node (at `depth`) to the end of the
+ * cursor's tree, descending only where a step says so. */
+void cbm_scope_walk_rest(CBMScopeWalk *w, TSTreeCursor *cur, uint32_t depth) {
+    if (!w) {
+        return;
+    }
     for (;;) {
-        TSNode n = ts_tree_cursor_current_node(&cur);
-        visited++;
-        sc_leave(w, depth);
-        w->depth = depth;
-        if (strcmp(ts_node_type(n), "ERROR") == 0) {
-            /* a parse the facts cannot trust: what follows is not proven, and
-             * what it holds may or may not be meant */
-            if (!sc_grow(w->ctx->arena, NULL, 0, &w->cond_depth, w->ncond, &w->cap_cond)) {
-                break;
-            }
-            w->cond_depth[w->ncond++] = depth;
-            sc_emit(w, CBM_SCOPE_OPAQUE, NULL, NULL, -1, ts_node_end_byte(n), 0);
+        g_scope_solo_steps++;
+        bool descend = cbm_scope_step(w, ts_tree_cursor_current_node(cur), depth);
+        if (w->failed) {
+            return;
         }
-        bool failed = false;
-        bool descend = sc_visit(w, n, &failed);
-        if (failed) {
-            break;
-        }
-        if (descend && ts_tree_cursor_goto_first_child(&cur)) {
+        if (descend && ts_tree_cursor_goto_first_child(cur)) {
             depth++;
             continue;
         }
         bool moved = false;
         while (!moved) {
-            if (ts_tree_cursor_goto_next_sibling(&cur)) {
+            if (ts_tree_cursor_goto_next_sibling(cur)) {
                 moved = true;
-            } else if (depth == 0 || !ts_tree_cursor_goto_parent(&cur)) {
+            } else if (depth == 0 || !ts_tree_cursor_goto_parent(cur)) {
                 break;
             } else {
                 depth--;
             }
         }
         if (!moved) {
-            break;
+            return;
         }
     }
+}
+
+void cbm_scope_walk_tree(CBMScopeWalk *w) {
+    if (!w) {
+        return;
+    }
+    TSTreeCursor cur = ts_tree_cursor_new(w->ctx->root);
+    cbm_scope_walk_rest(w, &cur, 0);
     ts_tree_cursor_delete(&cur);
-    return visited;
 }
 
 /* The file's package: the first named child of its package statement. */
@@ -423,42 +577,73 @@ static const char *sc_package(sc_walk_t *w, TSNode root) {
     return "";
 }
 
-void cbm_extract_scope(CBMExtractCtx *ctx) {
+/* The walk of one file, before its first step: NULL for a language without a
+ * row, and when memory ran out (no events then). Lives in the file's arena. */
+CBMScopeWalk *cbm_scope_begin(CBMExtractCtx *ctx) {
     const sc_lang_t *lang = ctx ? sc_lang(ctx->language) : NULL;
     if (!lang || ts_node_is_null(ctx->root)) {
-        return;
+        return NULL;
     }
-    sc_walk_t w = {.ctx = ctx, .lang = lang, .pkg = ""};
+    sc_walk_t *w = cbm_arena_alloc(ctx->arena, sizeof(*w));
+    if (!w) {
+        return NULL;
+    }
+    *w = (sc_walk_t){.ctx = ctx, .lang = lang, .pkg = ""};
     if (lang->package_kind) {
-        w.pkg = sc_package(&w, ctx->root);
+        w->pkg = sc_package(w, ctx->root);
+    }
+    if (lang->service_kind && !sc_names_of(w, ctx->root, lang->service_kind, &w->svcs, &w->nsvcs)) {
+        return NULL;
     }
     const CBMDefArray *defs = &ctx->result->defs;
     if (defs->count > 0) {
-        w.defs = cbm_arena_alloc(ctx->arena, (size_t)defs->count * sizeof(*w.defs));
-        if (!w.defs) {
-            return;
+        w->defs = cbm_arena_alloc(ctx->arena, (size_t)defs->count * sizeof(*w->defs));
+        if (!w->defs) {
+            return NULL;
         }
         for (int i = 0; i < defs->count; i++) {
-            w.defs[w.ndefs++] = (sc_ref_t){defs->items[i].start_line, i};
+            w->defs[w->ndefs++] = (sc_ref_t){defs->items[i].start_line, i};
         }
-        qsort(w.defs, (size_t)w.ndefs, sizeof(*w.defs), sc_ref_cmp);
+        qsort(w->defs, (size_t)w->ndefs, sizeof(*w->defs), sc_ref_cmp);
     }
     const CBMImportArray *imps = &ctx->result->imports;
     if (imps->count > 0) {
-        w.imps = cbm_arena_alloc(ctx->arena, (size_t)imps->count * sizeof(*w.imps));
-        if (!w.imps) {
-            return;
+        w->imps = cbm_arena_alloc(ctx->arena, (size_t)imps->count * sizeof(*w->imps));
+        if (!w->imps) {
+            return NULL;
         }
         for (int i = 0; i < imps->count; i++) {
             if (imps->items[i].module_path) {
-                w.imps[w.nimps++] = (sc_ref_t){imps->items[i].start_byte, i};
+                w->imps[w->nimps++] = (sc_ref_t){imps->items[i].start_byte, i};
             }
         }
-        qsort(w.imps, (size_t)w.nimps, sizeof(*w.imps), sc_ref_cmp);
+        qsort(w->imps, (size_t)w->nimps, sizeof(*w->imps), sc_ref_cmp);
     }
-    uint64_t visited = sc_walk_tree(&w, ctx->root);
-    atomic_fetch_add_explicit(&g_scope_nodes_visited, visited + w.steps, memory_order_relaxed);
+    return w;
+}
+
+/* After the last step, also when memory ran out during the walk. */
+void cbm_scope_end(CBMScopeWalk *w) {
+    if (!w) {
+        return;
+    }
+    CBMExtractCtx *ctx = w->ctx;
+    if (ts_node_has_error(ctx->root)) {
+        /* a tree with an error the walk may not meet as an ERROR node (a
+         * MISSING token the parser inserted): the compiler rejects the file,
+         * so nothing in it is proven */
+        sc_emit(w, CBM_SCOPE_OPAQUE, NULL, NULL, -1, ts_node_end_byte(ctx->root), 0);
+    }
+    atomic_fetch_add_explicit(&g_scope_nodes_visited, w->visited + w->steps, memory_order_relaxed);
     CBMScopeEventArray *ev = &ctx->result->scope;
+#ifdef CBM_ENABLE_TEST_SEAMS
+    /* CBM_TEST_SCOPE_UNSORTED: the events stay in the order the walk emitted
+     * them (tests compare two routes before the sort as well as after it). */
+    const char *unsorted = getenv("CBM_TEST_SCOPE_UNSORTED");
+    if (unsorted && unsorted[0]) {
+        return;
+    }
+#endif
     if (ev->count > SKIP_ONE) {
         qsort(ev->items, (size_t)ev->count, sizeof(*ev->items), sc_event_cmp);
     }
